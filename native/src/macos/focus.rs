@@ -6,6 +6,7 @@
 //! Explorer rename protection is a Windows-only concept, so those predicates are always false
 //! here and the no-activate show/hide path is never taken.
 
+use objc2::rc::autoreleasepool;
 use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication, NSWorkspace};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -67,10 +68,12 @@ static SESSION: Mutex<Session> = Mutex::new(Session {
 static RETURNING: AtomicU32 = AtomicU32::new(0);
 
 fn frontmost_pid() -> i32 {
-    NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .map(|app| app.processIdentifier())
-        .unwrap_or(0)
+    autoreleasepool(|_| {
+        NSWorkspace::sharedWorkspace()
+            .frontmostApplication()
+            .map(|app| app.processIdentifier())
+            .unwrap_or(0)
+    })
 }
 
 fn own_pid() -> i32 {
@@ -187,16 +190,18 @@ pub fn restore(action: Action) -> Result<(), String> {
     if foreground != own_pid() {
         return Err("已切换到其他窗口，自动粘贴已取消".into());
     }
-    let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
-        return Err("原输入应用已退出".into());
-    };
-    if !app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows) {
-        return Err("无法恢复原输入窗口".into());
-    }
-    // Activation is asynchronous. Do not block the main run loop waiting for it: AppKit
-    // needs that loop to resign our key window and restore the full-screen input window.
-    // The worker's wait_ready below confirms activation before any key is sent.
-    Ok(())
+    autoreleasepool(|_| {
+        let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
+            return Err("原输入应用已退出".into());
+        };
+        if !app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows) {
+            return Err("无法恢复原输入窗口".into());
+        }
+        // Activation is asynchronous. Do not block the main run loop waiting for it: AppKit
+        // needs that loop to resign our key window and restore the full-screen input window.
+        // The worker's wait_ready below confirms activation before any key is sent.
+        Ok(())
+    })
 }
 
 pub fn target_focused(action: Action) -> Result<bool, String> {

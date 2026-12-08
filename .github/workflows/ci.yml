@@ -33,6 +33,17 @@ jobs:
       - name: Lint Rust
         working-directory: native
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Bundle Windows installer
+        working-directory: native
+        shell: bash
+        run: ../ui/node_modules/.bin/tauri build --bundles nsis --config '{"build":{"beforeBuildCommand":null}}'
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: clipkeep-windows-nsis
+          path: native/target/release/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 30
 
   macos:
     runs-on: macos-15 # Apple Silicon (aarch64-apple-darwin, M1)

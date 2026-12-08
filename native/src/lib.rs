@@ -124,11 +124,24 @@ fn to_err(e: impl std::fmt::Display) -> String {
 
 impl Core {
     fn conn(&self) -> CmdResult<MutexGuard<'_, Connection>> {
-        self.db.lock().map_err(to_err)
+        // A panic while the database lock is held must not make every later save fail.
+        Ok(self
+            .db
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 
     fn settings(&self) -> Settings {
-        self.settings.read().map(|s| s.clone()).unwrap_or_default()
+        match self.settings.read() {
+            Ok(settings) => settings.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn settings_write(&self) -> std::sync::RwLockWriteGuard<'_, Settings> {
+        self.settings
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn max_bytes(&self) -> i64 {
@@ -201,11 +214,8 @@ impl Core {
         if !self.position_dirty.swap(false, Ordering::Relaxed) {
             return;
         }
-        let result = self
-            .settings
-            .read()
-            .map_err(to_err)
-            .and_then(|settings| self.settings_file.save(&settings).map_err(to_err));
+        let settings = self.settings();
+        let result = self.settings_file.save(&settings).map_err(to_err);
         if let Err(error) = result {
             self.position_dirty.store(true, Ordering::Relaxed);
             eprintln!("saving window position failed: {error}");
@@ -214,23 +224,109 @@ impl Core {
 }
 
 fn changed(app: &AppHandle) {
-    let _ = app.emit("clips-changed", ());
+    // The panel reloads on every show; avoid waking a hidden WebView on background copies.
+    if WINDOW_VISIBLE.load(Ordering::Relaxed) {
+        let _ = app.emit("clips-changed", ());
+    }
 }
 
-/// Copies waiting to be saved. Hashing, PNG encoding and thumbnails take a while for a large
+/// Copies waiting to be saved. Decoding, hashing and thumbnails take a while for a large
 /// picture; if the clipboard listener did that itself, a copy made meanwhile would be read only
-/// after the next one replaced it, and lost. The listener just reads and queues; one worker
-/// saves in order, so the list order still matches the copy order.
+/// after the next one replaced it, and lost. The listener copies clipboard bytes and queues
+/// them; one worker saves in order, so the list order still matches the copy order.
 const CAPTURE_QUEUE: usize = 16;
+
+/// Hashes once, keeps an original PNG when we have one, and drops our own paste echo.
+fn store_decoded_image(core: &Core, img: &images::Rgba, png: Option<&[u8]>) -> CmdResult<bool> {
+    let hash = images::hash(img);
+    if clipboard::consume_if_writeback(&hash) {
+        return Ok(false);
+    }
+    let saved = core.images.write_with_png(img, &hash, png)?;
+    if let Some(png) = png {
+        remember_png(png, img, &hash);
+    }
+    core.save_image(&saved, None)?;
+    Ok(true)
+}
 
 fn start_capture_worker(app: AppHandle) -> std::sync::mpsc::SyncSender<Captured> {
     let (queue, captures) = std::sync::mpsc::sync_channel::<Captured>(CAPTURE_QUEUE);
     std::thread::spawn(move || {
         for captured in captures {
-            on_local_copy(&app, captured);
+            // One bad picture must not kill the worker. Later copies still get saved.
+            let recovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                on_local_copy(&app, captured);
+            }));
+            if recovered.is_err() {
+                eprintln!("capture worker recovered from a panic; that copy was not saved");
+            }
         }
     });
     queue
+}
+
+/// Pixel hash of a PNG we already decoded. The key is the hash of the compressed bytes, so a
+/// second copy of the same screenshot does not decode the bitmap again.
+#[derive(Clone)]
+struct KnownPng {
+    hash: String,
+    width: u32,
+    height: u32,
+}
+
+const PNG_SEEN_LIMIT: usize = 64;
+static PNG_SEEN: std::sync::LazyLock<std::sync::Mutex<HashMap<blake3::Hash, KnownPng>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn png_seen() -> std::sync::MutexGuard<'static, HashMap<blake3::Hash, KnownPng>> {
+    PNG_SEEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn remember_png(png: &[u8], img: &images::Rgba, hash: &str) {
+    let mut seen = png_seen();
+    if seen.len() >= PNG_SEEN_LIMIT {
+        seen.clear();
+    }
+    seen.insert(
+        blake3::hash(png),
+        KnownPng {
+            hash: hash.to_string(),
+            width: img.width,
+            height: img.height,
+        },
+    );
+}
+
+fn known_png(png: &[u8]) -> Option<KnownPng> {
+    png_seen().get(&blake3::hash(png)).cloned()
+}
+
+/// A PNG whose compressed bytes we have decoded before. Returns whether a row was saved.
+/// `None` means the bytes are new and still need a full decode.
+fn reuse_stored_png(core: &Core, png: &[u8]) -> Option<bool> {
+    let known = known_png(png)?;
+    if clipboard::consume_if_writeback(&known.hash) {
+        return Some(false);
+    }
+    let bytes = core.images.stored_png_len(&known.hash)?;
+    let file = images::ImageStore::file_name(&known.hash);
+    let saved = images::Saved {
+        hash: known.hash,
+        file,
+        width: known.width,
+        height: known.height,
+        bytes,
+    };
+    match core.save_image(&saved, None) {
+        Ok(()) => Some(true),
+        Err(error) => {
+            eprintln!("save repeated png failed: {error}");
+            None
+        }
+    }
 }
 
 /// Runs on the capture worker, never on the clipboard listener.
@@ -240,28 +336,55 @@ fn on_local_copy(app: &AppHandle, captured: Captured) {
     }
     let core = app.state::<Core>();
     let result = match captured {
-        Captured::Text(text) => core.save_text(&text, None),
-        Captured::Image(img) => {
-            let hash = images::hash(&img);
-            core.images
-                .write(&img, &hash)
-                .and_then(|saved| core.save_image(&saved, None))
-        }
+        Captured::Text(text) => core.save_text(&text, None).map(|_| true),
+        Captured::Png(png) => match reuse_stored_png(&core, &png) {
+            Some(saved) => Ok(saved),
+            None => match images::decode_png(&png) {
+                Ok(img) => store_decoded_image(&core, &img, Some(&png)),
+                Err(e) => {
+                    eprintln!("save copied png failed: {e}");
+                    return;
+                }
+            },
+        },
+        Captured::Image(img) => store_decoded_image(&core, &img, None),
         Captured::ImageFiles(paths) => {
             let mut saved_any = false;
             for path in paths {
                 if clipboard::capture_paused() {
                     break;
                 }
-                let result = images::decode_file(&path).and_then(|img| {
+                let source = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned());
+                let saved = (|| -> CmdResult<bool> {
+                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                    // PNG bytes are stored as copied. JPEG and the other formats are decoded
+                    // from the file, which already enforces the pixel limits.
+                    if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                        && let Some(saved) = reuse_stored_png(&core, &bytes)
+                    {
+                        return Ok(saved);
+                    }
+                    let (img, png) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                        (images::decode_png(&bytes)?, Some(bytes.as_slice()))
+                    } else {
+                        (images::decode_file(&path)?, None)
+                    };
                     let hash = images::hash(&img);
-                    let source = path.file_name().map(|name| name.to_string_lossy());
-                    core.images
-                        .write(&img, &hash)
-                        .and_then(|saved| core.save_image(&saved, source.as_deref()))
-                });
-                match result {
-                    Ok(()) => saved_any = true,
+                    if clipboard::consume_if_writeback(&hash) {
+                        return Ok(false);
+                    }
+                    let saved = core.images.write_with_png(&img, &hash, png)?;
+                    if let Some(png) = png {
+                        remember_png(png, &img, &hash);
+                    }
+                    core.save_image(&saved, source.as_deref())?;
+                    Ok(true)
+                })();
+                match saved {
+                    Ok(true) => saved_any = true,
+                    Ok(false) => {}
                     Err(e) => eprintln!("save copied image file {} failed: {e}", path.display()),
                 }
             }
@@ -272,7 +395,8 @@ fn on_local_copy(app: &AppHandle, captured: Captured) {
         }
     };
     match result {
-        Ok(()) => changed(app),
+        Ok(true) => changed(app),
+        Ok(false) => {}
         Err(e) => eprintln!("save clip failed: {e}"),
     }
 }
@@ -543,25 +667,22 @@ fn put_on_clipboard(core: &Core, id: i64, to_top: bool, action: focus::Action) -
         .map_err(to_err)?
         .ok_or("条目不存在")?;
     if kind == db::KIND_IMAGE {
-        let img = core.images.load(&content)?;
-        let file = if core.settings().paste_image_as_file {
+        let hash = db::clip_hash(&*core.conn()?, id)
+            .map_err(to_err)?
+            .ok_or("条目不存在")?;
+        let file_name = if core.settings().paste_image_as_file {
             let source = db::source(&*core.conn()?, id).ok().flatten();
-            core.images
-                .png_bytes(&content)
-                .ok()
-                .map(|png| (png, paste_file_name(source.as_deref())))
+            Some(paste_file_name(source.as_deref()))
         } else {
             None
         };
+        // Read the stored PNG after the database lock is dropped. Publishing those bytes
+        // avoids decoding the bitmap just to build another one for the pasteboard.
+        let png = core.images.png_bytes(&content).map_err(to_err)?;
         if !focus::current(action) {
             return Err(focus::CANCELLED.into());
         }
-        clipboard::write_image(
-            &img,
-            file.as_ref()
-                .map(|(png, name)| (png.as_slice(), name.as_str())),
-        )
-        .map_err(to_err)?;
+        clipboard::write_stored_image(&png, &hash, file_name.as_deref())?;
     } else {
         if !focus::current(action) {
             return Err(focus::CANCELLED.into());
@@ -934,7 +1055,7 @@ fn start_drag(window: WebviewWindow) -> CmdResult<()> {
 
 #[tauri::command]
 fn toggle_keep_on_blur(app: AppHandle, core: State<Core>) -> CmdResult<bool> {
-    let mut current = core.settings.write().map_err(to_err)?;
+    let mut current = core.settings_write();
     let mut s = current.clone();
     s.keep_on_blur = !s.keep_on_blur;
     core.settings_file.save(&s).map_err(to_err)?;
@@ -1226,7 +1347,7 @@ fn get_storage_usage(core: State<Core>) -> CmdResult<StorageUsageView> {
 
 #[tauri::command]
 fn update_settings(app: AppHandle, core: State<Core>, settings: Settings) -> CmdResult<Settings> {
-    let mut current = core.settings.write().map_err(to_err)?;
+    let mut current = core.settings_write();
     let old = current.clone();
     let mut new = settings;
     new.window_x = old.window_x;
@@ -1677,6 +1798,25 @@ fn reveal_tray_menu(app: &AppHandle, window: &WebviewWindow) {
     }
     let _ = window.set_focus();
     let _ = window.emit("tray-menu-shown", ());
+}
+
+#[cfg(test)]
+mod png_seen_tests {
+    use super::*;
+
+    #[test]
+    fn identical_png_bytes_reuse_the_decoded_hash() {
+        let png = b"clipkeep-png-seen-unit";
+        let img = images::Rgba {
+            width: 1,
+            height: 1,
+            pixels: vec![9, 8, 7, 6],
+        };
+        remember_png(png, &img, "cached-pixel-hash");
+        let known = known_png(png).expect("cached png");
+        assert_eq!(known.hash, "cached-pixel-hash");
+        assert_eq!((known.width, known.height), (1, 1));
+    }
 }
 
 #[cfg(test)]
@@ -2337,9 +2477,7 @@ fn on_window_moved(app: &AppHandle, pos: PhysicalPosition<i32>) {
     let Some(core) = app.try_state::<Core>() else {
         return;
     };
-    let Ok(mut s) = core.settings.write() else {
-        return;
-    };
+    let mut s = core.settings_write();
     if s.remember_position && (s.window_x, s.window_y) != (Some(pos.x), Some(pos.y)) {
         s.window_x = Some(pos.x);
         s.window_y = Some(pos.y);

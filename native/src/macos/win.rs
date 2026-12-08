@@ -17,6 +17,7 @@ use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use objc2::rc::autoreleasepool;
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSRunningApplication, NSWindow, NSWindowCollectionBehavior,
     NSWorkspace,
@@ -190,20 +191,24 @@ static ACCESSIBILITY_ASKED: AtomicBool = AtomicBool::new(false);
 
 /// Remember the app that was frontmost before our panel appears, so a paste can go back to it.
 pub fn remember_foreground() {
-    let workspace = NSWorkspace::sharedWorkspace();
-    if let Some(app) = workspace.frontmostApplication() {
-        let pid = app.processIdentifier();
-        if pid > 0 && pid != std::process::id() as i32 {
-            PREV_FOREGROUND_PID.store(pid, Ordering::Relaxed);
+    autoreleasepool(|_| {
+        let workspace = NSWorkspace::sharedWorkspace();
+        if let Some(app) = workspace.frontmostApplication() {
+            let pid = app.processIdentifier();
+            if pid > 0 && pid != std::process::id() as i32 {
+                PREV_FOREGROUND_PID.store(pid, Ordering::Relaxed);
+            }
         }
-    }
+    });
 }
 
 /// Bring our own panel forward. `WebviewWindow::show()` already activates the app on macOS;
 /// this makes the activation explicit (and does not need a HWND).
 pub fn force_foreground() {
-    NSRunningApplication::currentApplication()
-        .activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+    autoreleasepool(|_| {
+        NSRunningApplication::currentApplication()
+            .activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+    });
 }
 
 /// Called on the event-loop thread before showing either popup. Always-on-top alone only
@@ -337,12 +342,14 @@ pub fn send_paste() -> bool {
 /// Kept for parity with the Windows helper name; the v0.2.4 flow uses `focus::restore` first.
 #[allow(dead_code)]
 pub fn paste_to_previous_window() {
-    let pid = PREV_FOREGROUND_PID.load(Ordering::Relaxed);
-    if pid > 0
-        && let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-    {
-        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
-    }
+    autoreleasepool(|_| {
+        let pid = PREV_FOREGROUND_PID.load(Ordering::Relaxed);
+        if pid > 0
+            && let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        {
+            app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+        }
+    });
     thread::sleep(Duration::from_millis(80));
     request_accessibility();
     send_cmd_v();

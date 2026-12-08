@@ -156,6 +156,7 @@ watch(query, () => {
   clearSelection(multiSelect);
   selected.value = 0;
   window.clearTimeout(searchTimer);
+  if (!windowShown) return;
   searchTimer = window.setTimeout(reload, 180);
 });
 
@@ -955,7 +956,9 @@ function onHidden() {
   page.value = "list";
   query.value = "";
   kindFilter.value = "all";
+  window.clearTimeout(searchTimer);
   listScrolled.value = false;
+  renderLimit.value = 24;
   closeMenus();
   previewGeneration++;
   previewClip.value = null;
@@ -1190,7 +1193,9 @@ onMounted(async () => {
   window.addEventListener("click", closeMenus);
   if (import.meta.env.PROD) document.addEventListener("contextmenu", preventNativeContextMenu);
   unlisteners.push(
-    await listen("clips-changed", () => reload(true)),
+    await listen("clips-changed", () => {
+      if (windowShown) reload(true);
+    }),
     await listen("groups-changed", reloadGroups),
     await listen<boolean>("window-shown", (e) => onShown(e.payload)),
     await listen("window-hidden", onHidden),

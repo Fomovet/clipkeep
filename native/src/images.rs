@@ -1,14 +1,17 @@
 use blake3::Hasher;
 use image::{
     ExtendedColorType, ImageBuffer, ImageEncoder, ImageFormat, ImageReader, Limits,
-    Rgba as RgbaPixel, codecs::png::PngEncoder, imageops,
+    Rgba as RgbaPixel,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+    imageops,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::io::{Error as IoError, ErrorKind};
 #[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 const THUMB_MAX_W: u32 = 640;
 const THUMB_MAX_H: u32 = 240;
@@ -38,6 +41,9 @@ pub struct Saved {
 pub struct ImageStore {
     originals: PathBuf,
     thumbs: PathBuf,
+    /// Resolved thumbnail paths. A missing file is treated as a miss, so a rename to the legacy
+    /// layout still finds the picture.
+    thumb_cache: Mutex<HashMap<String, PathBuf>>,
 }
 
 /// Hash of the decoded pixels using blake3 (10x faster than sha256), so the same picture matches
@@ -102,6 +108,23 @@ fn reject_reparse(path: &Path) -> Result<(), String> {
     }
 }
 
+/// A clipboard PNG can be stored directly when its header names the same bitmap we hashed.
+fn png_can_be_stored(png: &[u8], width: u32, height: u32) -> bool {
+    if png.len() < 24 || png.len() > 64 * 1024 * 1024 {
+        return false;
+    }
+    if &png[..8] != b"\x89PNG\r\n\x1a\n" || &png[12..16] != b"IHDR" {
+        return false;
+    }
+    let Ok(w) = png[16..20].try_into() else {
+        return false;
+    };
+    let Ok(h) = png[20..24].try_into() else {
+        return false;
+    };
+    u32::from_be_bytes(w) == width && u32::from_be_bytes(h) == height
+}
+
 fn limits() -> Limits {
     let mut l = Limits::default();
     l.max_image_width = Some(MAX_SIDE);
@@ -151,6 +174,7 @@ impl ImageStore {
         let store = Self {
             originals: data_dir.join("images"),
             thumbs: data_dir.join("thumbs"),
+            thumb_cache: Mutex::new(HashMap::new()),
         };
         std::fs::create_dir_all(&store.originals)?;
         std::fs::create_dir_all(&store.thumbs)?;
@@ -197,6 +221,17 @@ impl ImageStore {
 
     /// Writes the original and thumbnail if either is missing; cheap when both already exist.
     pub fn write(&self, img: &Rgba, hash: &str) -> Result<Saved, String> {
+        self.write_with_png(img, hash, None)
+    }
+
+    /// Same as `write`, but stores `png` bytes as-is when they are a real PNG of this image.
+    /// Screenshot tools already compressed the picture; re-encoding the decoded bitmap is wasted work.
+    pub fn write_with_png(
+        &self,
+        img: &Rgba,
+        hash: &str,
+        png: Option<&[u8]>,
+    ) -> Result<Saved, String> {
         check_size(img.width, img.height)?;
         let expected = (img.width as usize)
             .checked_mul(img.height as usize)
@@ -230,12 +265,18 @@ impl ImageStore {
                 reject_reparse(parent)?;
             }
             reject_reparse(&original)?;
-            crate::atomic_file::save_stream(&original, |file| {
-                PngEncoder::new(file)
-                    .write_image(&img.pixels, w, h, ExtendedColorType::Rgba8)
-                    .map_err(IoError::other)
-            })
-            .map_err(|e| e.to_string())?;
+            if let Some(png) = png.filter(|bytes| png_can_be_stored(bytes, w, h)) {
+                crate::atomic_file::save(&original, png).map_err(|e| e.to_string())?;
+            } else {
+                crate::atomic_file::save_stream(&original, |file| {
+                    // Lossless either way. Fast skips the default deflate search; the TIFF
+                    // fallback is the only path that still encodes a full-size PNG.
+                    PngEncoder::new_with_quality(file, CompressionType::Fast, FilterType::Sub)
+                        .write_image(&img.pixels, w, h, ExtendedColorType::Rgba8)
+                        .map_err(IoError::other)
+                })
+                .map_err(|e| e.to_string())?;
+            }
         }
 
         if !thumb.is_file() {
@@ -256,7 +297,7 @@ impl ImageStore {
             );
             let small = imageops::thumbnail(&view, tw, th);
             crate::atomic_file::save_stream(&thumb, |file| {
-                PngEncoder::new(file)
+                PngEncoder::new_with_quality(file, CompressionType::Fast, FilterType::Sub)
                     .write_image(small.as_raw(), tw, th, ExtendedColorType::Rgba8)
                     .map_err(IoError::other)
             })
@@ -273,6 +314,9 @@ impl ImageStore {
         })
     }
 
+    /// Decodes a stored PNG back into pixels. Paste publishes the file bytes directly, so the
+    /// running app does not call this; the round-trip tests do.
+    #[allow(dead_code)]
     pub fn load(&self, file: &str) -> Result<Rgba, String> {
         let hash = file_hash(file).ok_or("图片文件名无效")?;
         let path = self.existing_path(&self.originals, hash);
@@ -301,14 +345,46 @@ impl ImageStore {
         std::fs::read(path)
     }
 
+    /// Byte length of a stored original, when the file is a regular file inside the image store.
+    /// Repeat copies use this to skip decoding a picture whose pixels were hashed already.
+    pub fn stored_png_len(&self, hash: &str) -> Option<u64> {
+        if !valid_hash(hash) || is_reparse_point(&self.originals) {
+            return None;
+        }
+        let path = self.existing_path(&self.originals, hash);
+        if is_reparse_point(path.parent().unwrap_or(&self.originals)) || is_reparse_point(&path) {
+            return None;
+        }
+        std::fs::metadata(&path)
+            .ok()
+            .filter(|meta| meta.is_file())
+            .map(|meta| meta.len())
+    }
+
     pub fn thumb_path(&self, file: &str) -> Option<PathBuf> {
-        file_hash(file).and_then(|hash| {
-            let path = self.existing_path(&self.thumbs, hash);
-            (!is_reparse_point(&self.thumbs)
-                && !is_reparse_point(path.parent().unwrap_or(&self.thumbs))
-                && !is_reparse_point(&path))
-            .then_some(path)
-        })
+        if is_reparse_point(&self.thumbs) {
+            return None;
+        }
+        if let Some(path) = self
+            .thumb_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(file)
+            .filter(|path| path.is_file())
+            .cloned()
+        {
+            return Some(path);
+        }
+        let hash = file_hash(file)?;
+        let path = self.existing_path(&self.thumbs, hash);
+        if is_reparse_point(path.parent().unwrap_or(&self.thumbs)) || is_reparse_point(&path) {
+            return None;
+        }
+        self.thumb_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(file.to_string(), path.clone());
+        Some(path)
     }
 
     /// Full-size original, when the file is present and not behind a reparse point.
@@ -324,6 +400,10 @@ impl ImageStore {
     }
 
     pub fn remove(&self, file: &str) {
+        self.thumb_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(file);
         let Some(hash) = file_hash(file) else { return };
         let original = self.original_path(hash);
         let thumb = self.thumb_path_for_hash(hash);
@@ -496,6 +576,35 @@ mod tests {
         assert!(!legacy_original.exists());
         assert!(store.original_file_path(&saved.file).is_none());
         assert!(!legacy_thumb.exists());
+        std::fs::remove_dir(store.originals).unwrap();
+        std::fs::remove_dir(store.thumbs).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn original_png_bytes_are_stored_without_reencoding() {
+        let mut random = [0u8; 8];
+        getrandom::fill(&mut random).unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("clipkeep-png-keep-{}", u64::from_ne_bytes(random)));
+        std::fs::create_dir(&dir).unwrap();
+        let store = ImageStore::new(&dir).unwrap();
+        let image = Rgba {
+            width: 1,
+            height: 1,
+            pixels: vec![9, 17, 25, 255],
+        };
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub)
+            .write_image(&image.pixels, 1, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+        let digest = hash(&image);
+        let saved = store.write_with_png(&image, &digest, Some(&png)).unwrap();
+        assert_eq!(std::fs::read(store.original_path(&digest)).unwrap(), png);
+        assert_eq!(saved.bytes, png.len() as u64);
+        assert_eq!(store.stored_png_len(&digest), Some(saved.bytes));
+        assert_eq!(store.load(&saved.file).unwrap().pixels, image.pixels);
+        store.remove(&saved.file);
         std::fs::remove_dir(store.originals).unwrap();
         std::fs::remove_dir(store.thumbs).unwrap();
         std::fs::remove_dir(dir).unwrap();
