@@ -9,6 +9,7 @@ mod focus;
 mod focus;
 mod images;
 mod lan;
+mod merge;
 mod settings;
 mod update;
 
@@ -32,6 +33,9 @@ mod clipboard;
 #[path = "macos/instances.rs"]
 mod instances;
 #[cfg(target_os = "macos")]
+#[path = "macos/onboarding.rs"]
+mod macos_onboarding;
+#[cfg(target_os = "macos")]
 #[path = "macos/recover.rs"]
 mod recover;
 #[cfg(target_os = "macos")]
@@ -41,7 +45,7 @@ mod win;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use clipboard::Captured;
-use db::{Group, NewClip, RawClip, Scope};
+use db::{Group, KindFilter, NewClip, RawClip, Scope};
 use images::ImageStore;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -120,11 +124,24 @@ fn to_err(e: impl std::fmt::Display) -> String {
 
 impl Core {
     fn conn(&self) -> CmdResult<MutexGuard<'_, Connection>> {
-        self.db.lock().map_err(to_err)
+        // A panic while the database lock is held must not make every later save fail.
+        Ok(self
+            .db
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 
     fn settings(&self) -> Settings {
-        self.settings.read().map(|s| s.clone()).unwrap_or_default()
+        match self.settings.read() {
+            Ok(settings) => settings.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn settings_write(&self) -> std::sync::RwLockWriteGuard<'_, Settings> {
+        self.settings
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn max_bytes(&self) -> i64 {
@@ -197,11 +214,8 @@ impl Core {
         if !self.position_dirty.swap(false, Ordering::Relaxed) {
             return;
         }
-        let result = self
-            .settings
-            .read()
-            .map_err(to_err)
-            .and_then(|settings| self.settings_file.save(&settings).map_err(to_err));
+        let settings = self.settings();
+        let result = self.settings_file.save(&settings).map_err(to_err);
         if let Err(error) = result {
             self.position_dirty.store(true, Ordering::Relaxed);
             eprintln!("saving window position failed: {error}");
@@ -210,23 +224,109 @@ impl Core {
 }
 
 fn changed(app: &AppHandle) {
-    let _ = app.emit("clips-changed", ());
+    // The panel reloads on every show; avoid waking a hidden WebView on background copies.
+    if WINDOW_VISIBLE.load(Ordering::Relaxed) {
+        let _ = app.emit("clips-changed", ());
+    }
 }
 
-/// Copies waiting to be saved. Hashing, PNG encoding and thumbnails take a while for a large
+/// Copies waiting to be saved. Decoding, hashing and thumbnails take a while for a large
 /// picture; if the clipboard listener did that itself, a copy made meanwhile would be read only
-/// after the next one replaced it, and lost. The listener just reads and queues; one worker
-/// saves in order, so the list order still matches the copy order.
+/// after the next one replaced it, and lost. The listener copies clipboard bytes and queues
+/// them; one worker saves in order, so the list order still matches the copy order.
 const CAPTURE_QUEUE: usize = 16;
+
+/// Hashes once, keeps an original PNG when we have one, and drops our own paste echo.
+fn store_decoded_image(core: &Core, img: &images::Rgba, png: Option<&[u8]>) -> CmdResult<bool> {
+    let hash = images::hash(img);
+    if clipboard::consume_if_writeback(&hash) {
+        return Ok(false);
+    }
+    let saved = core.images.write_with_png(img, &hash, png)?;
+    if let Some(png) = png {
+        remember_png(png, img, &hash);
+    }
+    core.save_image(&saved, None)?;
+    Ok(true)
+}
 
 fn start_capture_worker(app: AppHandle) -> std::sync::mpsc::SyncSender<Captured> {
     let (queue, captures) = std::sync::mpsc::sync_channel::<Captured>(CAPTURE_QUEUE);
     std::thread::spawn(move || {
         for captured in captures {
-            on_local_copy(&app, captured);
+            // One bad picture must not kill the worker. Later copies still get saved.
+            let recovered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                on_local_copy(&app, captured);
+            }));
+            if recovered.is_err() {
+                eprintln!("capture worker recovered from a panic; that copy was not saved");
+            }
         }
     });
     queue
+}
+
+/// Pixel hash of a PNG we already decoded. The key is the hash of the compressed bytes, so a
+/// second copy of the same screenshot does not decode the bitmap again.
+#[derive(Clone)]
+struct KnownPng {
+    hash: String,
+    width: u32,
+    height: u32,
+}
+
+const PNG_SEEN_LIMIT: usize = 64;
+static PNG_SEEN: std::sync::LazyLock<std::sync::Mutex<HashMap<blake3::Hash, KnownPng>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn png_seen() -> std::sync::MutexGuard<'static, HashMap<blake3::Hash, KnownPng>> {
+    PNG_SEEN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn remember_png(png: &[u8], img: &images::Rgba, hash: &str) {
+    let mut seen = png_seen();
+    if seen.len() >= PNG_SEEN_LIMIT {
+        seen.clear();
+    }
+    seen.insert(
+        blake3::hash(png),
+        KnownPng {
+            hash: hash.to_string(),
+            width: img.width,
+            height: img.height,
+        },
+    );
+}
+
+fn known_png(png: &[u8]) -> Option<KnownPng> {
+    png_seen().get(&blake3::hash(png)).cloned()
+}
+
+/// A PNG whose compressed bytes we have decoded before. Returns whether a row was saved.
+/// `None` means the bytes are new and still need a full decode.
+fn reuse_stored_png(core: &Core, png: &[u8]) -> Option<bool> {
+    let known = known_png(png)?;
+    if clipboard::consume_if_writeback(&known.hash) {
+        return Some(false);
+    }
+    let bytes = core.images.stored_png_len(&known.hash)?;
+    let file = images::ImageStore::file_name(&known.hash);
+    let saved = images::Saved {
+        hash: known.hash,
+        file,
+        width: known.width,
+        height: known.height,
+        bytes,
+    };
+    match core.save_image(&saved, None) {
+        Ok(()) => Some(true),
+        Err(error) => {
+            eprintln!("save repeated png failed: {error}");
+            None
+        }
+    }
 }
 
 /// Runs on the capture worker, never on the clipboard listener.
@@ -236,28 +336,55 @@ fn on_local_copy(app: &AppHandle, captured: Captured) {
     }
     let core = app.state::<Core>();
     let result = match captured {
-        Captured::Text(text) => core.save_text(&text, None),
-        Captured::Image(img) => {
-            let hash = images::hash(&img);
-            core.images
-                .write(&img, &hash)
-                .and_then(|saved| core.save_image(&saved, None))
-        }
+        Captured::Text(text) => core.save_text(&text, None).map(|_| true),
+        Captured::Png(png) => match reuse_stored_png(&core, &png) {
+            Some(saved) => Ok(saved),
+            None => match images::decode_png(&png) {
+                Ok(img) => store_decoded_image(&core, &img, Some(&png)),
+                Err(e) => {
+                    eprintln!("save copied png failed: {e}");
+                    return;
+                }
+            },
+        },
+        Captured::Image(img) => store_decoded_image(&core, &img, None),
         Captured::ImageFiles(paths) => {
             let mut saved_any = false;
             for path in paths {
                 if clipboard::capture_paused() {
                     break;
                 }
-                let result = images::decode_file(&path).and_then(|img| {
+                let source = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned());
+                let saved = (|| -> CmdResult<bool> {
+                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                    // PNG bytes are stored as copied. JPEG and the other formats are decoded
+                    // from the file, which already enforces the pixel limits.
+                    if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                        && let Some(saved) = reuse_stored_png(&core, &bytes)
+                    {
+                        return Ok(saved);
+                    }
+                    let (img, png) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                        (images::decode_png(&bytes)?, Some(bytes.as_slice()))
+                    } else {
+                        (images::decode_file(&path)?, None)
+                    };
                     let hash = images::hash(&img);
-                    let source = path.file_name().map(|name| name.to_string_lossy());
-                    core.images
-                        .write(&img, &hash)
-                        .and_then(|saved| core.save_image(&saved, source.as_deref()))
-                });
-                match result {
-                    Ok(()) => saved_any = true,
+                    if clipboard::consume_if_writeback(&hash) {
+                        return Ok(false);
+                    }
+                    let saved = core.images.write_with_png(&img, &hash, png)?;
+                    if let Some(png) = png {
+                        remember_png(png, &img, &hash);
+                    }
+                    core.save_image(&saved, source.as_deref())?;
+                    Ok(true)
+                })();
+                match saved {
+                    Ok(true) => saved_any = true,
+                    Ok(false) => {}
                     Err(e) => eprintln!("save copied image file {} failed: {e}", path.display()),
                 }
             }
@@ -268,7 +395,8 @@ fn on_local_copy(app: &AppHandle, captured: Captured) {
         }
     };
     match result {
-        Ok(()) => changed(app),
+        Ok(true) => changed(app),
+        Ok(false) => {}
         Err(e) => eprintln!("save clip failed: {e}"),
     }
 }
@@ -287,14 +415,24 @@ fn list_clips(
     scope: String,
     group_id: Option<i64>,
     query: String,
+    kind: Option<String>,
 ) -> CmdResult<Vec<db::Clip>> {
-    let mut clips =
-        db::list(&*core.conn()?, scope_of(&scope, group_id), query.trim()).map_err(to_err)?;
+    let mut clips = db::list_with_kind(
+        &*core.conn()?,
+        scope_of(&scope, group_id),
+        query.trim(),
+        KindFilter::parse(kind.as_deref().unwrap_or("all")),
+    )
+    .map_err(to_err)?;
     for clip in &mut clips {
         if let Some(file) = &clip.file {
             clip.thumb = core
                 .images
                 .thumb_path(file)
+                .map(|path| path.to_string_lossy().into_owned());
+            clip.image = core
+                .images
+                .original_file_path(file)
                 .map(|path| path.to_string_lossy().into_owned());
         }
     }
@@ -310,6 +448,37 @@ fn get_clip_text(core: State<Core>, id: i64) -> CmdResult<String> {
         return Err("只能预览文本条目".into());
     }
     Ok(text)
+}
+
+/// Offers a save-file dialog and writes the original PNG. `None` if the user cancelled.
+#[tauri::command]
+async fn save_clip_image(app: AppHandle, id: i64) -> CmdResult<Option<String>> {
+    let (file, default_name) = {
+        let core = app.state::<Core>();
+        let conn = core.conn()?;
+        let (kind, content) = db::get(&conn, id).map_err(to_err)?.ok_or("条目不存在")?;
+        if kind != db::KIND_IMAGE {
+            return Err("只能保存图片条目".into());
+        }
+        let source = db::source(&conn, id).ok().flatten();
+        (content, paste_file_name(source.as_deref()))
+    };
+    let Some(path) = app
+        .dialog()
+        .file()
+        .add_filter("PNG 图片", &["png"])
+        .set_file_name(&default_name)
+        .blocking_save_file()
+    else {
+        return Ok(None);
+    };
+    let path = path.into_path().map_err(to_err)?;
+    let bytes = {
+        let core = app.state::<Core>();
+        core.images.png_bytes(&file).map_err(to_err)?
+    };
+    std::fs::write(&path, bytes).map_err(to_err)?;
+    Ok(Some(path.display().to_string()))
 }
 
 #[tauri::command]
@@ -384,13 +553,20 @@ fn copy_lan_code(core: State<Core>, address: String) -> CmdResult<()> {
 async fn send_clip_to_peer(app: AppHandle, id: i64, address: String) -> CmdResult<()> {
     tauri::async_runtime::spawn_blocking(move || {
         let core = app.state::<Core>();
-        let (kind, text) = db::get(&*core.conn()?, id)
+        let (kind, content) = db::get(&*core.conn()?, id)
             .map_err(to_err)?
             .ok_or("条目不存在")?;
-        if kind != db::KIND_TEXT {
-            return Err("仅支持传送文本".into());
+        match kind.as_str() {
+            db::KIND_TEXT => core.lan.send_text(&address, &content),
+            db::KIND_IMAGE => {
+                let png = core
+                    .images
+                    .png_bytes(&content)
+                    .map_err(|e| format!("读取图片失败：{e}"))?;
+                core.lan.send_image(&address, &png)
+            }
+            _ => Err("仅支持传送文本和图片".into()),
         }
-        core.lan.send_text(&address, &text)
     })
     .await
     .map_err(to_err)?
@@ -491,25 +667,22 @@ fn put_on_clipboard(core: &Core, id: i64, to_top: bool, action: focus::Action) -
         .map_err(to_err)?
         .ok_or("条目不存在")?;
     if kind == db::KIND_IMAGE {
-        let img = core.images.load(&content)?;
-        let file = if core.settings().paste_image_as_file {
+        let hash = db::clip_hash(&*core.conn()?, id)
+            .map_err(to_err)?
+            .ok_or("条目不存在")?;
+        let file_name = if core.settings().paste_image_as_file {
             let source = db::source(&*core.conn()?, id).ok().flatten();
-            core.images
-                .png_bytes(&content)
-                .ok()
-                .map(|png| (png, paste_file_name(source.as_deref())))
+            Some(paste_file_name(source.as_deref()))
         } else {
             None
         };
+        // Read the stored PNG after the database lock is dropped. Publishing those bytes
+        // avoids decoding the bitmap just to build another one for the pasteboard.
+        let png = core.images.png_bytes(&content).map_err(to_err)?;
         if !focus::current(action) {
             return Err(focus::CANCELLED.into());
         }
-        clipboard::write_image(
-            &img,
-            file.as_ref()
-                .map(|(png, name)| (png.as_slice(), name.as_str())),
-        )
-        .map_err(to_err)?;
+        clipboard::write_stored_image(&png, &hash, file_name.as_deref())?;
     } else {
         if !focus::current(action) {
             return Err(focus::CANCELLED.into());
@@ -688,6 +861,46 @@ async fn copy_clip(app: AppHandle, id: i64) -> CmdResult<()> {
     transfer_clip(app, id, false).await
 }
 
+/// Paste every selected text clip as one string. Ids stay in the order the panel
+/// sent (multi-select order). The clipboard write is `clipboard::write_text`, the
+/// same call a single text paste makes, then one paste key is injected.
+#[tauri::command]
+async fn paste_merged(app: AppHandle, ids: Vec<i64>) -> CmdResult<()> {
+    // `State` has no `Drop`, so the DB guard ends with this block instead of `drop`.
+    let (text, pinned) = {
+        let core = app.state::<Core>();
+        let pinned = core.settings().keep_on_blur;
+        let text = {
+            let conn = core.conn()?;
+            let mut loaded = Vec::with_capacity(ids.len());
+            for id in &ids {
+                loaded.push(db::get(&conn, *id).map_err(to_err)?);
+            }
+            let rows = loaded.iter().map(|row| {
+                row.as_ref()
+                    .map(|(kind, content)| (kind.as_str(), content.as_str()))
+            });
+            merge::merge_loaded(rows, merge::SEPARATOR)
+                .map_err(|error| error.message().to_string())?
+        };
+        (text, pinned)
+    };
+    let action = focus::claim()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let result = (|| {
+            if !focus::current(action) {
+                return Err(focus::CANCELLED.into());
+            }
+            clipboard::write_text(&text).map_err(to_err)?;
+            return_to_input(&app, action, true, pinned)
+        })();
+        focus::finish(action);
+        result
+    })
+    .await
+    .map_err(to_err)?
+}
+
 #[tauri::command]
 async fn hide_window(app: AppHandle) -> CmdResult<()> {
     let action = focus::dismiss()?;
@@ -724,6 +937,79 @@ fn open_release_page() -> CmdResult<()> {
         .spawn()
         .map(drop)
         .map_err(to_err)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MacosSetupState {
+    /// False on Windows. The guide is never shown there.
+    applies: bool,
+    trusted: bool,
+    /// First launch, or a later launch before the user postpones, while Accessibility is off.
+    show_guide: bool,
+}
+
+#[tauri::command]
+fn macos_setup_state(core: State<Core>) -> MacosSetupState {
+    #[cfg(target_os = "macos")]
+    {
+        let trusted = win::accessibility_trusted();
+        // Granted permission forgets a postponement, so revoking it can show the guide again.
+        if trusted
+            && macos_onboarding::dismissed(&core.data_dir)
+            && let Err(error) = macos_onboarding::clear_dismissal(&core.data_dir)
+        {
+            eprintln!("clearing accessibility guide postponement failed: {error}");
+        }
+        let dismissed = macos_onboarding::dismissed(&core.data_dir);
+        MacosSetupState {
+            applies: true,
+            trusted,
+            show_guide: macos_onboarding::should_show_guide(trusted, dismissed),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = core;
+        MacosSetupState {
+            applies: false,
+            trusted: true,
+            show_guide: false,
+        }
+    }
+}
+
+#[tauri::command]
+fn open_accessibility_settings() -> CmdResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        win::open_accessibility_settings().map_err(to_err)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("仅 macOS 需要辅助功能权限".into())
+    }
+}
+
+#[tauri::command]
+fn dismiss_accessibility_guide(core: State<Core>) -> CmdResult<()> {
+    #[cfg(target_os = "macos")]
+    {
+        macos_onboarding::dismiss(&core.data_dir).map_err(|error| format!("无法保存选择：{error}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = core;
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn set_accessibility_guide_hold(hold: bool) {
+    #[cfg(target_os = "macos")]
+    macos_onboarding::set_hold(hold);
+    #[cfg(not(target_os = "macos"))]
+    let _ = hold;
 }
 
 #[tauri::command]
@@ -769,7 +1055,7 @@ fn start_drag(window: WebviewWindow) -> CmdResult<()> {
 
 #[tauri::command]
 fn toggle_keep_on_blur(app: AppHandle, core: State<Core>) -> CmdResult<bool> {
-    let mut current = core.settings.write().map_err(to_err)?;
+    let mut current = core.settings_write();
     let mut s = current.clone();
     s.keep_on_blur = !s.keep_on_blur;
     core.settings_file.save(&s).map_err(to_err)?;
@@ -1061,7 +1347,7 @@ fn get_storage_usage(core: State<Core>) -> CmdResult<StorageUsageView> {
 
 #[tauri::command]
 fn update_settings(app: AppHandle, core: State<Core>, settings: Settings) -> CmdResult<Settings> {
-    let mut current = core.settings.write().map_err(to_err)?;
+    let mut current = core.settings_write();
     let old = current.clone();
     let mut new = settings;
     new.window_x = old.window_x;
@@ -1515,6 +1801,25 @@ fn reveal_tray_menu(app: &AppHandle, window: &WebviewWindow) {
 }
 
 #[cfg(test)]
+mod png_seen_tests {
+    use super::*;
+
+    #[test]
+    fn identical_png_bytes_reuse_the_decoded_hash() {
+        let png = b"clipkeep-png-seen-unit";
+        let img = images::Rgba {
+            width: 1,
+            height: 1,
+            pixels: vec![9, 8, 7, 6],
+        };
+        remember_png(png, &img, "cached-pixel-hash");
+        let known = known_png(png).expect("cached png");
+        assert_eq!(known.hash, "cached-pixel-hash");
+        assert_eq!((known.width, known.height), (1, 1));
+    }
+}
+
+#[cfg(test)]
 mod import_tests {
     use super::*;
 
@@ -1958,6 +2263,17 @@ fn show_main(app: &AppHandle) {
         return;
     }
     win::log_diagnostic("show-main-begin");
+    #[cfg(target_os = "macos")]
+    let preserve_editor = {
+        // Re-activating a panel with an open guide must keep its original paste target.
+        let resuming_guide =
+            WINDOW_VISIBLE.load(Ordering::Relaxed) && macos_onboarding::hold_open();
+        if macos_accessibility_guide_pending(app) {
+            macos_onboarding::set_hold(true);
+        }
+        !resuming_guide && focus::begin_session()
+    };
+    #[cfg(windows)]
     let preserve_editor = focus::begin_session();
     hide_tray_menu_window(app);
     FOCUS_EPOCH.fetch_add(1, Ordering::Relaxed);
@@ -2161,9 +2477,7 @@ fn on_window_moved(app: &AppHandle, pos: PhysicalPosition<i32>) {
     let Some(core) = app.try_state::<Core>() else {
         return;
     };
-    let Ok(mut s) = core.settings.write() else {
-        return;
-    };
+    let mut s = core.settings_write();
     if s.remember_position && (s.window_x, s.window_y) != (Some(pos.x), Some(pos.y)) {
         s.window_x = Some(pos.x);
         s.window_y = Some(pos.y);
@@ -2171,14 +2485,24 @@ fn on_window_moved(app: &AppHandle, pos: PhysicalPosition<i32>) {
     }
 }
 
-/// Pinned (keep_on_blur) or mid-drag: don't auto-hide.
+/// Pinned (keep_on_blur), mid-drag, or the macOS first-run guide: don't auto-hide.
 fn should_keep_open(app: &AppHandle) -> bool {
+    #[cfg(target_os = "macos")]
+    if macos_onboarding::hold_open() {
+        return true;
+    }
     if db::now_ms() < SUPPRESS_HIDE_UNTIL.load(Ordering::Relaxed) {
         return true;
     }
     app.try_state::<Core>()
         .map(|c| c.settings().keep_on_blur)
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_accessibility_guide_pending(app: &AppHandle) -> bool {
+    app.try_state::<Core>()
+        .is_some_and(|core| macos_onboarding::should_present(&core.data_dir))
 }
 
 fn on_main_focus_changed(app: &AppHandle, focused: bool) {
@@ -2204,22 +2528,32 @@ fn on_main_focus_changed(app: &AppHandle, focused: bool) {
         let pinned = app
             .try_state::<Core>()
             .is_some_and(|core| core.settings().keep_on_blur);
-        if pinned {
-            if focus::foreground_changed() {
-                if let Some(window) = main_window(app) {
-                    if let Err(error) = window.set_focusable(false) {
-                        win::log_diagnostic(&format!("set-nonfocusable-failed {error}"));
-                        hide_main(app);
-                        return;
+        // The Accessibility guide stays open while System Settings is frontmost. Do not
+        // cancel the session, and do not follow that app: on macOS foreground_changed()
+        // rewrites the paste target even though it returns false. A later click must
+        // still paste into the application that was frontmost when the panel opened.
+        #[cfg(target_os = "macos")]
+        let follow_foreground = !macos_onboarding::hold_open();
+        #[cfg(not(target_os = "macos"))]
+        let follow_foreground = true;
+        if follow_foreground {
+            if pinned {
+                if focus::foreground_changed() {
+                    if let Some(window) = main_window(app) {
+                        if let Err(error) = window.set_focusable(false) {
+                            win::log_diagnostic(&format!("set-nonfocusable-failed {error}"));
+                            hide_main(app);
+                            return;
+                        }
+                        PRESERVE_EDITOR_MODE.store(true, Ordering::Relaxed);
+                        let _ = window.emit("rename-safe-mode-changed", true);
+                        watch_preserved_editor(app);
                     }
-                    PRESERVE_EDITOR_MODE.store(true, Ordering::Relaxed);
-                    let _ = window.emit("rename-safe-mode-changed", true);
-                    watch_preserved_editor(app);
+                    return;
                 }
-                return;
+            } else {
+                focus::cancel();
             }
-        } else {
-            focus::cancel();
         }
     }
     if !should_keep_open(app) {
@@ -2441,12 +2775,36 @@ pub fn run() {
             }
             let to_tray = recover::resume_in_tray(&handle.state::<Core>().data_dir)
                 .unwrap_or_else(|| std::env::args().any(|a| a == AUTOSTART_ARG));
-            if !to_tray {
+            // Accessibility is required for paste, but the system dialog used to wait until
+            // the first paste. Show the guide on first launch even when this process was
+            // started hidden (logon or WebView recovery).
+            #[cfg(target_os = "macos")]
+            let present_accessibility_guide = macos_accessibility_guide_pending(&handle);
+            #[cfg(target_os = "macos")]
+            let show_on_launch = !to_tray || present_accessibility_guide;
+            #[cfg(not(target_os = "macos"))]
+            let show_on_launch = !to_tray;
+            if show_on_launch {
                 show_main(&handle);
             } else if let Some(w) = main_window(&handle) {
                 // Started at logon, or restarted after losing WebView2: hidden until the
                 // first hotkey.
                 set_low_memory(&w, true);
+            }
+            #[cfg(target_os = "macos")]
+            if present_accessibility_guide {
+                let prompt_on = handle.clone();
+                std::thread::spawn(move || {
+                    // Let the panel activate first. The consent dialog is easy to drop if
+                    // it is requested before the app is frontmost.
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let _ = prompt_on.run_on_main_thread(|| {
+                        if !win::accessibility_trusted() {
+                            win::log_diagnostic("accessibility-guide-presented");
+                            win::request_accessibility();
+                        }
+                    });
+                });
             }
             Ok(())
         })
@@ -2479,6 +2837,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_clips,
             get_clip_text,
+            save_clip_image,
             update_clip_text,
             get_capture_paused,
             toggle_capture_paused,
@@ -2501,6 +2860,7 @@ pub fn run() {
             reorder_groups,
             paste_clip,
             copy_clip,
+            paste_merged,
             hide_window,
             get_rename_safe_mode,
             open_release_page,
@@ -2520,7 +2880,11 @@ pub fn run() {
             get_storage_usage,
             update_settings,
             export_data,
-            import_data
+            import_data,
+            macos_setup_state,
+            open_accessibility_settings,
+            dismiss_accessibility_guide,
+            set_accessibility_guide_hold
         ])
         .run(tauri::generate_context!())
         .expect("error while running clipkeep");

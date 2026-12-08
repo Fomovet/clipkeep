@@ -105,8 +105,15 @@ fn writeback_guard() -> &'static WritebackGuard {
     WRITEBACK_GUARD.get_or_init(WritebackGuard::new)
 }
 
+/// Called by the capture worker after an image has been decoded.
+pub fn consume_if_writeback(content_hash: &str) -> bool {
+    writeback_guard().should_skip(content_hash)
+}
+
 pub enum Captured {
     Text(String),
+    /// macOS queues compressed PNG bytes and decodes them on the worker. Windows never produces this.
+    Png(Vec<u8>),
     Image(Rgba),
     ImageFiles(Vec<PathBuf>),
 }
@@ -116,6 +123,8 @@ impl Captured {
     fn content_hash(&self) -> String {
         match self {
             Captured::Text(text) => crate::db::text_hash(text),
+            // The pixel hash is known only after decode, on the capture worker.
+            Captured::Png(_) => String::new(),
             Captured::Image(img) => crate::images::hash(img),
             Captured::ImageFiles(paths) => {
                 let mut hasher = blake3::Hasher::new();
@@ -144,9 +153,10 @@ impl<F: FnMut(Captured)> ClipboardHandler for Handler<F> {
             return CallbackResult::Next;
         }
         if let Some(captured) = read() {
-            // Check if this is our own writeback echo
-            let content_hash = captured.content_hash();
-            if writeback_guard().should_skip(&content_hash) {
+            // Bitmaps are hashed after they leave this callback, so a large paste does not
+            // block the Win32 clipboard listener.
+            let deferred = matches!(captured, Captured::Png(_) | Captured::Image(_));
+            if !deferred && writeback_guard().should_skip(&captured.content_hash()) {
                 return CallbackResult::Next;
             }
             if !capture_paused() {
@@ -590,6 +600,20 @@ fn paste_dir() -> PathBuf {
 
 fn is_paste_file(path: &Path) -> bool {
     path.starts_with(paste_dir())
+}
+
+/// Puts a stored PNG back on the clipboard. Windows still decodes, because GDI wants a DIB;
+/// `pixel_hash` is re-derived by `write_image` from those pixels.
+pub fn write_stored_image(
+    png: &[u8],
+    pixel_hash: &str,
+    file_name: Option<&str>,
+) -> Result<(), String> {
+    if pixel_hash.is_empty() {
+        return Err("图片数据无效".into());
+    }
+    let img = crate::images::decode_png(png)?;
+    write_image(&img, file_name.map(|name| (png, name))).map_err(|e| e.to_string())
 }
 
 /// `file` (PNG bytes, file name) also offers the picture as a file with that name. Browsers name
