@@ -7,6 +7,7 @@
 use crate::images::{MAX_PIXELS, Rgba};
 use arboard::ImageData;
 use clipboard_master::{CallbackResult, ClipboardHandler, Master};
+use objc2::rc::autoreleasepool;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -85,8 +86,17 @@ fn writeback_guard() -> &'static WritebackGuard {
     WRITEBACK_GUARD.get_or_init(WritebackGuard::new)
 }
 
+/// Called by the capture worker after an image has been decoded. Text and file drops are decided
+/// on the listener, where hashing them is cheap.
+pub fn consume_if_writeback(content_hash: &str) -> bool {
+    writeback_guard().should_skip(content_hash)
+}
+
 pub enum Captured {
     Text(String),
+    /// Compressed PNG copied off the pasteboard. Decoded on the capture worker so the monitor
+    /// never asks pasteboardd for a synthesized uncompressed TIFF.
+    Png(Vec<u8>),
     Image(Rgba),
     ImageFiles(Vec<PathBuf>),
 }
@@ -95,6 +105,8 @@ impl Captured {
     fn content_hash(&self) -> String {
         match self {
             Captured::Text(text) => crate::db::text_hash(text),
+            // The pixel hash is known only after decode, on the capture worker.
+            Captured::Png(_) => String::new(),
             Captured::Image(img) => crate::images::hash(img),
             Captured::ImageFiles(paths) => {
                 let mut hasher = blake3::Hasher::new();
@@ -113,21 +125,35 @@ struct Handler<F: FnMut(Captured)> {
     on_change: F,
 }
 
+/// `changeCount` is one integer IPC. 200ms is the capture latency; the old 500ms poll only
+/// delayed recording and did not save meaningful CPU.
+const CLIPBOARD_POLL: Duration = Duration::from_millis(200);
+
 impl<F: FnMut(Captured)> ClipboardHandler for Handler<F> {
+    fn sleep_interval(&self) -> Duration {
+        CLIPBOARD_POLL
+    }
+
     fn on_clipboard_change(&mut self) -> CallbackResult {
-        if capture_paused() || is_excluded() || too_large() {
-            return CallbackResult::Next;
-        }
-        if let Some(captured) = read() {
-            let content_hash = captured.content_hash();
-            if writeback_guard().should_skip(&content_hash) {
+        // The monitor runs on a dedicated Rust thread with no RunLoop; drain Objective-C
+        // autoreleased pasteboard buffers after every change so NSData/CFData never accumulate.
+        autoreleasepool(|_| {
+            if capture_paused() || is_excluded() || too_large() {
                 return CallbackResult::Next;
             }
-            if !capture_paused() {
-                (self.on_change)(captured);
+            if let Some(captured) = read() {
+                // PNG and TIFF pixels are hashed after decode, on the worker. Doing it here
+                // would stall the next copy behind a full-screen bitmap.
+                let deferred = matches!(captured, Captured::Png(_) | Captured::Image(_));
+                if !deferred && writeback_guard().should_skip(&captured.content_hash()) {
+                    return CallbackResult::Next;
+                }
+                if !capture_paused() {
+                    (self.on_change)(captured);
+                }
             }
-        }
-        CallbackResult::Next
+            CallbackResult::Next
+        })
     }
 
     fn on_clipboard_error(&mut self, _error: std::io::Error) -> CallbackResult {
@@ -136,6 +162,10 @@ impl<F: FnMut(Captured)> ClipboardHandler for Handler<F> {
 }
 
 impl<F: FnMut(Captured)> ClipboardHandler for &mut Handler<F> {
+    fn sleep_interval(&self) -> Duration {
+        CLIPBOARD_POLL
+    }
+
     fn on_clipboard_change(&mut self) -> CallbackResult {
         (**self).on_clipboard_change()
     }
@@ -198,9 +228,7 @@ fn too_large() -> bool {
         return false;
     }
     let over = |(w, h): (u64, u64)| w == 0 || h == 0 || w.saturating_mul(h) > MAX_PIXELS;
-    pb::image_representations()
-        .iter()
-        .any(|bytes| bytes.len() > MAX_IMAGE_BYTES || png_dims(bytes).is_some_and(over))
+    pb::image_exceeds_limits(MAX_IMAGE_BYTES, |header| png_dims(header).is_some_and(over))
 }
 
 fn has_bitmap() -> bool {
@@ -291,6 +319,19 @@ fn read_with_retry(retry_delays: &[Duration]) -> Option<Captured> {
 }
 
 fn read_image() -> Option<Captured> {
+    // Screenshots and browsers already offer `public.png`. Copy those bytes and leave decoding
+    // to the worker. `arboard`'s image read always requests `public.tiff`, which forces
+    // pasteboardd to build an uncompressed bitmap (a Retina shot is tens of megabytes).
+    if let Some(png) = pb::png_bytes()
+        && png.len() <= MAX_IMAGE_BYTES
+        && let Some((w, h)) = png_dims(&png)
+        && w != 0
+        && h != 0
+        && w.saturating_mul(h) <= MAX_PIXELS
+    {
+        return Some(Captured::Png(png));
+    }
+
     let mut last_error = String::new();
     for attempt in 0..=IMAGE_RETRY_DELAYS.len() {
         match arboard::Clipboard::new().and_then(|mut cb| cb.get_image()) {
@@ -340,7 +381,9 @@ fn suppress_writeback(content_hash: String) {
 pub fn write_text(text: &str) -> Result<(), arboard::Error> {
     let hash = crate::db::text_hash(text);
     suppress_writeback(hash);
-    arboard::Clipboard::new()?.set_text(text.to_owned())
+    // `arboard`'s write paths do not create an autorelease pool; drain here so calls from
+    // Tokio blocking worker threads never leak autoreleased NSPasteboard objects.
+    autoreleasepool(|_| arboard::Clipboard::new()?.set_text(text.to_owned()))
 }
 
 fn paste_dir() -> PathBuf {
@@ -349,6 +392,35 @@ fn paste_dir() -> PathBuf {
 
 fn is_paste_file(path: &Path) -> bool {
     path.starts_with(paste_dir())
+}
+
+/// Puts a stored PNG back on the pasteboard without decoding it into a bitmap first.
+/// `pixel_hash` is the hash saved with the row, so the capture worker can drop the echo.
+pub fn write_stored_image(
+    png: &[u8],
+    pixel_hash: &str,
+    file_name: Option<&str>,
+) -> Result<(), String> {
+    if png.len() < 24 || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("图片数据无效".into());
+    }
+    suppress_writeback(pixel_hash.to_string());
+    let path = file_name.and_then(|name| match write_paste_file(png, name) {
+        Ok(path) => Some(path),
+        Err(e) => {
+            eprintln!("could not write the paste file: {e}");
+            None
+        }
+    });
+    if let Some(path) = &path {
+        suppress_writeback(Captured::ImageFiles(vec![path.clone()]).content_hash());
+    }
+    if pb::write_png(png, path.as_deref()) {
+        return Ok(());
+    }
+    // A pasteboard that rejects raw PNG still gets an NSImage, same as before.
+    let img = crate::images::decode_png(png)?;
+    write_image(&img, file_name.map(|name| (png, name))).map_err(|e| e.to_string())
 }
 
 pub fn write_image(img: &Rgba, file: Option<(&[u8], &str)>) -> Result<(), arboard::Error> {
@@ -363,15 +435,18 @@ pub fn write_image(img: &Rgba, file: Option<(&[u8], &str)>) -> Result<(), arboar
     if let Some(path) = &path {
         suppress_writeback(Captured::ImageFiles(vec![path.clone()]).content_hash());
     }
-    arboard::Clipboard::new()?.set_image(ImageData {
-        width: img.width as usize,
-        height: img.height as usize,
-        bytes: Cow::Borrowed(&img.pixels),
-    })?;
-    if let Some(path) = path {
-        pb::append_file_url(&path);
-    }
-    Ok(())
+    // Drain autoreleased TIFF / NSImage / NSPasteboard objects created on worker threads.
+    autoreleasepool(|_| {
+        arboard::Clipboard::new()?.set_image(ImageData {
+            width: img.width as usize,
+            height: img.height as usize,
+            bytes: Cow::Borrowed(&img.pixels),
+        })?;
+        if let Some(path) = path {
+            pb::append_file_url(&path);
+        }
+        Ok(())
+    })
 }
 
 fn write_paste_file(png: &[u8], name: &str) -> std::io::Result<PathBuf> {

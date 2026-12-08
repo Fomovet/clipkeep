@@ -67,6 +67,8 @@ export interface LanState {
 }
 
 export type Scope = "all" | "fav" | "group";
+/** List filter under the search box. `all` shows every row. */
+export type KindFilter = "all" | "image" | "color";
 
 export const api = {
   listClips: (scope: Scope, groupId: number | null, query: string) =>
@@ -166,16 +168,29 @@ export interface UiState {
   scope: Scope;
   groupId: number | null;
   scrollTop: number;
+  kindFilter: KindFilter;
+}
+
+function kindFilterOf(value: unknown): KindFilter {
+  return value === "image" || value === "color" ? value : "all";
 }
 
 export function loadUi(): UiState {
   try {
     const raw = localStorage.getItem(UI_KEY);
-    if (raw) return { scope: "all", groupId: null, scrollTop: 0, ...JSON.parse(raw) };
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<UiState>;
+      return {
+        scope: parsed.scope ?? "all",
+        groupId: parsed.groupId ?? null,
+        scrollTop: parsed.scrollTop ?? 0,
+        kindFilter: kindFilterOf(parsed.kindFilter),
+      };
+    }
   } catch {
     // Corrupt or unavailable browser storage should not prevent the window from opening.
   }
-  return { scope: "all", groupId: null, scrollTop: 0 };
+  return { scope: "all", groupId: null, scrollTop: 0, kindFilter: "all" };
 }
 
 export function saveUi(state: Partial<UiState>) {

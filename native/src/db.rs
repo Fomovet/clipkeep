@@ -116,7 +116,18 @@ fn preview_of(kind: &str, content: &str) -> Option<String> {
 
 pub fn open(path: &Path) -> rusqlite::Result<Connection> {
     let mut conn = Connection::open(path)?;
-    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    // WAL + NORMAL is the durable setting SQLite recommends for applications: a crash cannot
+    // roll back a committed copy, and writers no longer wait for a full fsync on every insert.
+    // Power loss can drop the last transaction, which a clipboard history can tolerate.
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -16000;
+         PRAGMA mmap_size = 134217728;
+         PRAGMA wal_autocheckpoint = 1000;",
+    )?;
+    conn.busy_timeout(std::time::Duration::from_secs(2))?;
     // Fails fast on a damaged file so the caller can move it aside instead of crashing later.
     let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
     if check != "ok" {
@@ -291,11 +302,27 @@ pub fn enforce_storage(conn: &Connection, max_bytes: i64) -> rusqlite::Result<Ve
         }
     }
     let tx = conn.unchecked_transaction()?;
-    for id in ids {
-        tx.execute("DELETE FROM clips WHERE id = ?1", params![id])?;
-    }
+    delete_ids(&tx, &ids)?;
     tx.commit()?;
     Ok(files)
+}
+
+/// One statement per chunk. SQLite's variable limit is far above a clipboard history, but a
+/// single `IN` list still stays bounded so a tiny quota cannot build a megabyte of SQL.
+fn delete_ids(tx: &rusqlite::Transaction, ids: &[i64]) -> rusqlite::Result<()> {
+    const CHUNK: usize = 400;
+    for chunk in ids.chunks(CHUNK) {
+        let mut sql = String::from("DELETE FROM clips WHERE id IN (");
+        for (i, _) in chunk.iter().enumerate() {
+            if i > 0 {
+                sql.push(',');
+            }
+            sql.push('?');
+        }
+        sql.push(')');
+        tx.execute(&sql, rusqlite::params_from_iter(chunk))?;
+    }
+    Ok(())
 }
 
 /// Uses the same eligibility rule as automatic cleanup, so the displayed quota matches trimming.
@@ -340,7 +367,17 @@ pub fn list(conn: &Connection, scope: Scope, query: &str) -> rusqlite::Result<Ve
         Scope::Group(id) => filters.push(format!("group_id = {id}")),
     }
     if !query.is_empty() {
-        filters.push("(kind = 'text' AND content LIKE ?1 ESCAPE '\\')".into());
+        // Most copies fit in the preview. SQLite skips the second branch when the preview
+        // already matches, so a search does not read multi-megabyte bodies unless it has to.
+        // A miss still scans only texts longer than the preview, which keeps the old behavior
+        // of matching past the first 400 characters.
+        filters.push(
+            "(kind = 'text' AND (\
+                COALESCE(preview, '') LIKE ?1 ESCAPE '\\' \
+                OR ((preview IS NULL OR length(CAST(preview AS BLOB)) < size) AND content LIKE ?1 ESCAPE '\\')\
+            ))"
+            .into(),
+        );
     }
     let where_clause = if filters.is_empty() {
         String::new()
@@ -407,6 +444,14 @@ pub fn get(conn: &Connection, id: i64) -> rusqlite::Result<Option<(String, Strin
         params![id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
+    .optional()
+}
+
+/// Pixel or text hash stored for this row, used to ignore our own paste without re-reading it.
+pub fn clip_hash(conn: &Connection, id: i64) -> rusqlite::Result<Option<String>> {
+    conn.query_row("SELECT hash FROM clips WHERE id = ?1", params![id], |r| {
+        r.get(0)
+    })
     .optional()
 }
 
@@ -834,9 +879,38 @@ mod tests {
                 .unwrap()
                 .truncated
         );
-        // Search still matches text beyond the preview.
+        // A hit inside the preview must not require reading the body, and a hit that exists
+        // only past the preview must still be found.
+        assert_eq!(list(&conn, Scope::All, "字字").unwrap().len(), 1);
         let tail_hit = list(&conn, Scope::All, &"字".repeat(PREVIEW_CHARS + 10)).unwrap();
         assert_eq!(tail_hit.len(), 1);
+        assert!(list(&conn, Scope::All, "不存在的句子").unwrap().is_empty());
+    }
+
+    #[test]
+    fn open_keeps_wal_without_syncing_every_insert() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipkeep-db-open-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("clipkeep.db");
+        let conn = open(&path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let sync: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        let cache: i64 = conn
+            .query_row("PRAGMA cache_size", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        assert_eq!(sync, 1);
+        assert_eq!(cache, -16000);
+        drop(conn);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

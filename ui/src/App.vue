@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from "vue";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { api, applyTheme, loadUi, saveUi, type Clip, type Group, type LanPeer, type Scope } from "./api";
+import { api, applyTheme, loadUi, saveUi, type Clip, type Group, type KindFilter, type LanPeer, type Scope } from "./api";
 import SettingsView from "./components/SettingsView.vue";
 import ClipIcon from "./components/ClipIcon.vue";
 import { useUpdate } from "./update";
@@ -15,12 +15,19 @@ const scope = ref<Scope>("all");
 const activeGroup = ref<number | null>(null);
 const query = ref("");
 const clips = ref<Clip[]>([]);
+// Picture / hex-colour chips under the search box. Empty means every row.
+const kindFilter = ref<KindFilter>(loadUi().kindFilter);
+const filteredClips = computed(() => {
+  if (kindFilter.value === "image") return clips.value.filter((c) => c.kind === "image");
+  if (kindFilter.value === "color") return clips.value.filter((c) => !!c.color);
+  return clips.value;
+});
 // Rows are rendered in steps: all 1000 cost the renderer ~40MB while a screenful is visible.
 const RENDER_STEP = 100;
 // Shortest row (one line of text) plus its gap, for working out how many rows a scroll offset spans.
 const MIN_ROW_HEIGHT = 74;
 const renderLimit = ref(RENDER_STEP);
-const visibleClips = computed(() => clips.value.slice(0, renderLimit.value));
+const visibleClips = computed(() => filteredClips.value.slice(0, renderLimit.value));
 const groups = ref<Group[]>([]);
 const selected = ref(0);
 const pinnedWindow = ref(false);
@@ -81,6 +88,23 @@ const unlisteners: UnlistenFn[] = [];
 const groupName = (id: number | null) => groups.value.find((g) => g.id === id)?.name ?? null;
 
 let loadSeq = 0;
+
+function sameRow(a: Clip, b: Clip) {
+  return a.kind === b.kind && a.preview === b.preview && a.size === b.size && a.truncated === b.truncated
+    && a.width === b.width && a.height === b.height && a.favorite === b.favorite && a.pinned === b.pinned
+    && a.updatedAt === b.updatedAt && a.source === b.source && a.groupId === b.groupId
+    && a.color === b.color && a.thumb === b.thumb;
+}
+
+function reuseRows(rows: Clip[]) {
+  if (!clips.value.length) return rows;
+  const prev = new Map(clips.value.map((row) => [row.id, row]));
+  return rows.map((row) => {
+    const old = prev.get(row.id);
+    return old && sameRow(old, row) ? old : row;
+  });
+}
+
 async function reload(keepScroll = false) {
   const seq = ++loadSeq;
   const prev = keepScroll ? (listEl.value?.scrollTop ?? 0) : 0;
@@ -92,8 +116,8 @@ async function reload(keepScroll = false) {
     const viewport = listEl.value?.clientHeight ?? 0;
     renderLimit.value = Math.max(RENDER_STEP, Math.ceil((restoreScroll + viewport) / MIN_ROW_HEIGHT) + RENDER_STEP);
   }
-  clips.value = rows;
-  if (selected.value >= rows.length) selected.value = Math.max(0, rows.length - 1);
+  clips.value = reuseRows(rows);
+  if (selected.value >= filteredClips.value.length) selected.value = Math.max(0, filteredClips.value.length - 1);
   nextTick(() => {
     if (listEl.value) listEl.value.scrollTop = keepScroll ? prev : restoreScroll;
     listScrolled.value = (listEl.value?.scrollTop ?? 0) > 0;
@@ -104,6 +128,20 @@ async function reload(keepScroll = false) {
 async function reloadGroups() {
   groups.value = await api.listGroups();
   if (scope.value === "group" && !groups.value.some((g) => g.id === activeGroup.value)) selectScope("all");
+}
+
+function toggleKindFilter(next: KindFilter) {
+  const turningOn = kindFilter.value !== next;
+  kindFilter.value = turningOn ? next : "all";
+  // Text search never returns pictures, so a leftover query would make this chip look empty.
+  if (turningOn && next === "image" && query.value) query.value = "";
+  saveUi({ kindFilter: kindFilter.value });
+  selected.value = 0;
+  renderLimit.value = RENDER_STEP;
+  nextTick(() => {
+    if (listEl.value) listEl.value.scrollTop = 0;
+    listScrolled.value = false;
+  });
 }
 
 function selectScope(s: Scope, groupId: number | null = null) {
@@ -120,6 +158,7 @@ watch([scope, activeGroup], () => {
 watch(query, () => {
   selected.value = 0;
   window.clearTimeout(searchTimer);
+  if (!windowShown) return;
   searchTimer = window.setTimeout(reload, 180);
 });
 
@@ -565,7 +604,7 @@ function openClipMenu(c: Clip, e: MouseEvent) {
   closeMenus();
   clipMenu.clipId = c.id;
   clipMenu.open = true;
-  selected.value = Math.max(0, clips.value.findIndex((row) => row.id === c.id));
+  selected.value = Math.max(0, filteredClips.value.findIndex((row) => row.id === c.id));
   if (e.type === "contextmenu") {
     placeMenu(clipMenu, e.clientX + 4, e.clientY + 4, ".clip-menu", true);
     leaveRoomForSubmenus(e.clientX);
@@ -598,8 +637,8 @@ async function moveTo(groupId: number | null) {
 }
 
 function move(delta: number) {
-  if (!clips.value.length) return;
-  selected.value = Math.min(clips.value.length - 1, Math.max(0, selected.value + delta));
+  if (!filteredClips.value.length) return;
+  selected.value = Math.min(filteredClips.value.length - 1, Math.max(0, selected.value + delta));
   nextTick(() => listEl.value?.children[selected.value]?.scrollIntoView({ block: "nearest" }));
 }
 
@@ -681,11 +720,15 @@ function onKey(e: KeyboardEvent) {
     }
     return;
   }
-  const current = clips.value[selected.value];
+  const current = filteredClips.value[selected.value];
   const ctrl = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
   let handled = true;
-  if (e.key === "Escape") query.value ? (query.value = "") : hideWindow();
+  if (e.key === "Escape") {
+    if (query.value) query.value = "";
+    else if (kindFilter.value !== "all") toggleKindFilter(kindFilter.value);
+    else hideWindow();
+  }
   else if (e.key === "ArrowDown") move(1);
   else if (e.key === "ArrowUp") move(-1);
   else if (e.key === "PageDown") move(8);
@@ -698,7 +741,7 @@ function onKey(e: KeyboardEvent) {
   } else if (ctrl && key === "p") togglePin(current);
   else if (ctrl && key === "s") toggleFav(current);
   else if (ctrl && key === "d") remove(current);
-  else if (ctrl && /^[1-9]$/.test(e.key)) paste(clips.value[Number(e.key) - 1]);
+  else if (ctrl && /^[1-9]$/.test(e.key)) paste(filteredClips.value[Number(e.key) - 1]);
   else handled = false;
   if (handled) e.preventDefault();
 }
@@ -721,7 +764,7 @@ function onScroll() {
   // Menus are fixed in place; once their row scrolls away they would point at nothing.
   if (clipMenu.open) closeMenus();
   const el = listEl.value;
-  if (el && renderLimit.value < clips.value.length && el.scrollTop + el.clientHeight > el.scrollHeight - 600) {
+  if (el && renderLimit.value < filteredClips.value.length && el.scrollTop + el.clientHeight > el.scrollHeight - 600) {
     renderLimit.value += RENDER_STEP;
   }
   listScrolled.value = (listEl.value?.scrollTop ?? 0) > 0;
@@ -742,10 +785,13 @@ function backToTop() {
 function onHidden() {
   windowShown = false;
   preserveExplorerRename.value = false;
-  // Reset while hidden so the next show doesn't open on the old page or search.
+  // Reset while hidden so the next show doesn't open on the old page or search, and drop
+  // off-screen rows/thumbnails from the hidden WebView without flashing an empty list on show.
   page.value = "list";
   query.value = "";
+  window.clearTimeout(searchTimer);
   listScrolled.value = false;
+  renderLimit.value = 24;
   closeMenus();
   previewGeneration++;
   previewClip.value = null;
@@ -814,6 +860,7 @@ async function onShown(renameSafeMode?: boolean) {
   // Restore keyboard control before the database refresh finishes.
   if (!preserveRename) nextTick(() => searchEl.value?.focus());
   const ui = loadUi();
+  kindFilter.value = ui.kindFilter;
   restoreScroll = ui.scrollTop;
   selected.value = 0;
   // Groups stay current through groups-changed, so the remembered tab is restored right away
@@ -838,7 +885,9 @@ onMounted(async () => {
   window.addEventListener("click", closeMenus);
   if (import.meta.env.PROD) document.addEventListener("contextmenu", preventNativeContextMenu);
   unlisteners.push(
-    await listen("clips-changed", () => reload(true)),
+    await listen("clips-changed", () => {
+      if (windowShown) reload(true);
+    }),
     await listen("groups-changed", reloadGroups),
     await listen<boolean>("window-shown", (e) => onShown(e.payload)),
     await listen("window-hidden", onHidden),
@@ -912,6 +961,29 @@ onUnmounted(() => {
           <button v-if="query" class="icon-btn clear" title="清除" @click="query = ''"><ClipIcon name="close" /></button>
         </div>
 
+        <div class="kind-filters" role="toolbar" aria-label="按类型筛选">
+          <button
+            type="button"
+            class="kind-filter"
+            :class="{ on: kindFilter === 'image' }"
+            :aria-pressed="kindFilter === 'image'"
+            title="只看图片"
+            @click="toggleKindFilter('image')"
+          >
+            <ClipIcon name="image" />图片
+          </button>
+          <button
+            type="button"
+            class="kind-filter"
+            :class="{ on: kindFilter === 'color' }"
+            :aria-pressed="kindFilter === 'color'"
+            title="只看色值"
+            @click="toggleKindFilter('color')"
+          >
+            <ClipIcon name="palette" />色值
+          </button>
+        </div>
+
         <button v-if="paused" class="pause-banner" @click="api.toggleCapturePaused()">
           <ClipIcon name="pause" /> 记录已暂停 · 点击继续
         </button>
@@ -926,7 +998,7 @@ onUnmounted(() => {
         <li
           v-for="(c, i) in visibleClips"
           :key="c.id"
-          v-memo="[c, i, i === selected, scope, groupName(c.groupId), preserveExplorerRename]"
+          v-memo="[c, i < 9 ? i : -1, i === selected, scope, groupName(c.groupId), preserveExplorerRename]"
           class="item"
           :class="{ selected: i === selected, pinned: c.pinned }"
           :title="itemHint(c, i)"
@@ -971,23 +1043,27 @@ onUnmounted(() => {
             </div>
           </div>
         </li>
-        <li v-if="!clips.length" class="empty">
-          <ClipIcon :name="scope === 'fav' ? 'star' : scope === 'group' ? 'folder' : 'clipboard'" class="empty-icon" />
+        <li v-if="!filteredClips.length" class="empty">
+          <ClipIcon :name="kindFilter === 'image' ? 'image' : kindFilter === 'color' ? 'palette' : scope === 'fav' ? 'star' : scope === 'group' ? 'folder' : 'clipboard'" class="empty-icon" />
           <p>
             {{
               query
                 ? "没有匹配的内容"
-                : scope === "fav"
-                  ? "还没有收藏，划到条目上点星标"
-                  : scope === "group"
-                    ? "这个分组是空的，右键条目可移入"
-                    : "复制点什么，它就会出现在这里"
+                : kindFilter === "image"
+                  ? "没有图片"
+                  : kindFilter === "color"
+                    ? "没有色值"
+                    : scope === "fav"
+                      ? "还没有收藏，划到条目上点星标"
+                      : scope === "group"
+                        ? "这个分组是空的，右键条目可移入"
+                        : "复制点什么，它就会出现在这里"
             }}
           </p>
         </li>
       </ul>
       <button
-        v-if="listScrolled && clips.length"
+        v-if="listScrolled && filteredClips.length"
         class="back-to-top"
         type="button"
         title="回到顶部"
@@ -1218,6 +1294,36 @@ onUnmounted(() => {
 .search .clear {
   width: 24px;
   height: 24px;
+}
+.kind-filters {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+.kind-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: var(--fs-sm);
+  font-weight: 500;
+  transition: background 0.14s var(--ease), color 0.14s var(--ease), border-color 0.14s var(--ease);
+}
+.kind-filter svg { width: 13px; height: 13px; }
+.kind-filter:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+.kind-filter.on {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent);
+  font-weight: 600;
 }
 .pause-banner,
 .notice-banner {
